@@ -43,12 +43,15 @@ function supabaseApi() {
       return s;
     },
     signOut: () => sb.auth.signOut(),
-    changePassword: async (password) => must(await sb.auth.updateUser({ password })),
+    async changePassword(password) {
+      must(await sb.auth.updateUser({ password }));
+      must(await sb.rpc('password_changed'));
+    },
     needsAdmin: async () => (await fn('bootstrap_status')).needsAdmin,
     bootstrapAdmin: (username, password) => fn('bootstrap_admin', { username, password }),
 
     async loadAdmin() {
-      const [settings, members, contributions, loans, loanPayments, entries, profiles, invites] = await Promise.all([
+      const [settings, members, contributions, loans, loanPayments, entries, profiles, invites, tempPasswords] = await Promise.all([
         all(sb.from('settings').select('*').single()),
         all(sb.from('members').select('*').order('full_name')),
         all(sb.from('contribution_payments').select('*').order('paid_on')),
@@ -57,8 +60,9 @@ function supabaseApi() {
         all(sb.from('fund_entries').select('*').order('entry_date')),
         all(sb.from('profiles').select('*')),
         all(sb.from('invites').select('*')),
+        all(sb.from('temp_passwords').select('*')),
       ]);
-      return { settings, members, contributions, loans, loanPayments, entries, profiles, invites };
+      return { settings, members, contributions, loans, loanPayments, entries, profiles, invites, tempPasswords };
     },
     async loadMember() {
       const [settings, members, contributions, loans, loanPayments, comaker, entries] = await Promise.all([
@@ -80,7 +84,9 @@ function supabaseApi() {
     updateSettings: (patch) => all(sb.from('settings').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', 1).select()),
 
     createLogin: (member_id, username, password) => fn('create', { member_id, username, password }),
-    resetPassword: (user_id, password) => fn('reset_password', { user_id, password }),
+    resetPassword: async (user_id) => (await fn('reset_password', { user_id })).password,
+    createReady: async (count) => (await fn('create_ready', { count })).made,
+    giveLogin: (member_id) => fn('give_login', { member_id }),
     deleteLogin: (user_id) => fn('delete', { user_id }),
     createInvite: (member_id) => fn('invite', { member_id }),
     cancelInvite: async (member_id) => must(await sb.from('invites').delete().eq('member_id', member_id)),
@@ -99,11 +105,13 @@ function supabaseApi() {
 function demoApi() {
   const KEY = 'sf2027-demo';
   const uid = () => crypto.randomUUID();
+  const demoTemp = () => { const r = (s) => s[Math.floor(Math.random() * s.length)]; return Array.from({ length: 4 }, () => r('bdfghklmnprstvz') + r('aeiou')).join('') + (10 + Math.floor(Math.random() * 90)); };
   const today = new Date().toISOString().slice(0, 10);
   const load = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } };
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { /* ignore */ } };
   let db = load() || seed();
   db.invites ||= [];
+  db.tempPasswords ||= [];
   let current = null;
   try { current = JSON.parse(sessionStorage.getItem(KEY + '-who')); } catch { /* none */ }
 
@@ -143,7 +151,7 @@ function demoApi() {
     const entries = [{ id: uid(), entry_date: '2026-12-05', kind: 'expense', amount: 150, description: 'Bank transfer fees', member_id: null }];
     const profiles = [{ user_id: 'demo-admin', username: 'admin', role: 'admin', member_id: null },
       { user_id: 'demo-carla', username: 'carla', role: 'member', member_id: members[2].id }];
-    return { settings, members, contributions, loans, loanPayments, entries, profiles, invites: [], audit: [] };
+    return { settings, members, contributions, loans, loanPayments, entries, profiles, invites: [], tempPasswords: [], audit: [] };
   }
 
   const tableKey = { members: 'members', contribution_payments: 'contributions', loans: 'loans', loan_payments: 'loanPayments', fund_entries: 'entries' };
@@ -178,7 +186,11 @@ function demoApi() {
       return this.session();
     },
     async signOut() { current = null; try { sessionStorage.removeItem(KEY + '-who'); } catch { /* ignore */ } },
-    async changePassword() { /* demo: no-op */ },
+    async changePassword(password) {
+      const p = db.profiles.find((x) => x.user_id === current.user_id);
+      p.password = password; p.must_change_password = false;
+      db.tempPasswords = db.tempPasswords.filter((x) => x.user_id !== p.user_id); save();
+    },
     async needsAdmin() { return false; },
     async bootstrapAdmin() { throw new Error('Not available in demo'); },
     async loadAdmin() { return clone({ ...db, audit: undefined }); },
@@ -227,7 +239,32 @@ function demoApi() {
       if (password.length < 8) throw new Error('Password must be 8–72 characters.');
       db.profiles.push({ user_id: uid(), username, role: 'member', member_id }); save();
     },
-    async resetPassword() { /* demo */ },
+    async resetPassword(user_id) {
+      const password = demoTemp(); const p = db.profiles.find((x) => x.user_id === user_id);
+      p.password = password; p.must_change_password = true;
+      db.tempPasswords = db.tempPasswords.filter((x) => x.user_id !== user_id).concat({ user_id, password }); save();
+      return password;
+    },
+    async createReady(count) {
+      const made = [];
+      for (let i = 1; made.length < count && i < 1000; i++) {
+        const username = 'member' + String(i).padStart(2, '0');
+        if (db.profiles.some((p) => p.username === username)) continue;
+        const user_id = uid(); const password = demoTemp();
+        db.profiles.push({ user_id, username, role: 'member', member_id: null, must_change_password: true, password });
+        db.tempPasswords.push({ user_id, password }); made.push({ user_id, username, password });
+      }
+      save(); return made;
+    },
+    async giveLogin(member_id) {
+      if (db.profiles.some((p) => p.member_id === member_id)) throw new Error('This member already has a login.');
+      let p = db.profiles.filter((x) => x.role === 'member' && !x.member_id).sort((a, b) => a.username.localeCompare(b.username))[0];
+      if (!p) { await this.createReady(1); p = db.profiles.find((x) => x.role === 'member' && !x.member_id); }
+      p.member_id = member_id; db.invites = db.invites.filter((i) => i.member_id !== member_id);
+      let tp = db.tempPasswords.find((x) => x.user_id === p.user_id);
+      save();
+      return { username: p.username, password: tp ? tp.password : await this.resetPassword(p.user_id) };
+    },
     async deleteLogin(user_id) { db.profiles = db.profiles.filter((p) => p.user_id !== user_id); save(); },
     async createInvite(member_id) {
       if (db.profiles.some((p) => p.member_id === member_id)) throw new Error('This member already has a login.');

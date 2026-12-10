@@ -21,7 +21,9 @@ async function boot() {
   try {
     S.session = await api.session();
     if (!S.session) return (await api.needsAdmin().catch(() => false)) ? renderSetup() : renderLogin();
+    if (S.session.profile.must_change_password) return renderSetOwnPassword();
     await refresh();
+    if (!isAdmin() && !S.data.member) return renderNotLinked();
     window.addEventListener('hashchange', () => { document.querySelectorAll('dialog').forEach((d) => d.remove()); render(); });
     render();
   } catch (e) {
@@ -113,6 +115,30 @@ async function renderJoin(code) {
     } catch (x) { err.textContent = x.message; } finally { btn.disabled = false; }
   });
   u.focus();
+}
+
+function renderSetOwnPassword() {
+  const p = input({ type: 'password', autocomplete: 'new-password', required: true, minLength: 8 });
+  const p2 = input({ type: 'password', autocomplete: 'new-password', required: true });
+  const btn = h('button', { class: 'btn primary', type: 'submit', style: { width: '100%' } }, 'Save my password');
+  const out = h('button', { class: 'btn ghost', type: 'button', style: { width: '100%' }, onclick: signOut }, 'Sign out');
+  const { form, err } = loginShell('Choose your own password',
+    `Welcome, ${S.session.profile.username}! Please replace the temporary password with one only you know. You'll use it from now on.`,
+    [field('New password', p, 'At least 8 characters.'), field('Type it again', p2), btn, out]);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault(); err.textContent = '';
+    if (p.value.length < 8) { err.textContent = 'Password must be at least 8 characters.'; return; }
+    if (p.value !== p2.value) { err.textContent = 'The two passwords do not match.'; return; }
+    btn.disabled = true;
+    try { await api.changePassword(p.value); toast('Password saved'); await boot(); }
+    catch (x) { err.textContent = x.message; } finally { btn.disabled = false; }
+  });
+  p.focus();
+}
+
+function renderNotLinked() {
+  const out = h('button', { class: 'btn primary', type: 'button', style: { width: '100%' }, onclick: signOut }, 'Sign out');
+  loginShell('Almost there', 'Your login works, but it is not linked to your member record yet. Please message the administrator.', [out]);
 }
 
 // ---------------------------------------------------------------------
@@ -506,6 +532,7 @@ function viewMembers() {
   const rows = S.sum.memberRows;
   return [
     pageHead('Official member list', 'Members', h('button', { class: 'btn primary', onclick: () => memberForm(), html: ICONS.plus + 'Add member' })),
+    readyLoginsCard(),
     h('div', { class: 'card' }, h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'Member'), h('th', { class: 'num' }, 'Monthly'), h('th', { class: 'num hide-sm' }, 'Heads'), h('th', { class: 'num hide-sm' }, 'Contributed'), h('th', { class: 'num' }, 'Outstanding'), h('th', { class: 'num hide-sm' }, 'Loan balance'), h('th', {}, 'Login'))),
       h('tbody', {}, rows.map(({ member, st }) => h('tr', { class: 'click', onclick: () => memberDetail(member.id) },
@@ -546,20 +573,28 @@ function memberDetail(id) {
   const adv = S.data.entries.filter((e) => e.kind === 'advance' && e.member_id === id);
   const inv = (S.data.invites || []).find((i) => i.member_id === id && new Date(i.expires_at) > new Date());
   let m;
+  const temp = prof && (S.data.tempPasswords || []).find((x) => x.user_id === prof.user_id);
   const loginBox = prof
-    ? h('div', { class: 'row' }, badge('@' + prof.username, 'accent plain'), h('div', { class: 'spacer' }),
-      h('button', { class: 'btn sm', onclick: () => { m.close(); credentialsDlg(member, prof); } }, 'Reset password'),
-      h('button', { class: 'btn sm ghost danger', onclick: async () => {
-        if (!await confirmDlg('Remove login?', `${member.full_name} will no longer be able to sign in. Their records stay.`, 'Remove login')) return;
-        await api.deleteLogin(prof.user_id); m.close(); toast('Login removed'); await reload();
-      } }, 'Remove login'))
-    : inv
-      ? h('div', { class: 'row' }, h('span', { class: 'muted small' }, `Invite link sent · works until ${fdate(inv.expires_at.slice(0, 10))}`), h('div', { class: 'spacer' }),
-        h('button', { class: 'btn sm primary', onclick: () => { m.close(); inviteDlg(member, inv); } }, 'Show link'),
-        h('button', { class: 'btn sm ghost danger', onclick: async () => { await api.cancelInvite(id); m.close(); toast('Invite cancelled'); await reload(); } }, 'Cancel invite'))
-      : h('div', { class: 'row' }, h('span', { class: 'muted small' }, 'No login yet.'), h('div', { class: 'spacer' }),
-        h('button', { class: 'btn sm primary', onclick: async () => { const r = await api.createInvite(id); m.close(); await reload(); inviteDlg(member, r); } }, 'Invite link'),
-        h('button', { class: 'btn sm ghost', onclick: () => { m.close(); credentialsDlg(member, null); } }, 'Set login myself'));
+    ? h('div', { class: 'stack' },
+      h('div', { class: 'row' }, badge('@' + prof.username, 'accent plain'),
+        h('span', { class: 'muted small' }, temp ? `Temporary password: ${temp.password}` : 'Has set their own password')),
+      h('div', { class: 'row' },
+        temp ? h('button', { class: 'btn sm primary', onclick: () => { m.close(); loginMessageDlg(member, prof.username, temp.password); } }, 'Send login details') : null,
+        h('button', { class: 'btn sm', onclick: async () => {
+          if (!await confirmDlg('Give a new temporary password?', `${member.full_name}'s current password will stop working. They will choose a new one when they sign in.`, 'New password')) return;
+          const pw = await api.resetPassword(prof.user_id); m.close(); await reload(); loginMessageDlg(member, prof.username, pw);
+        } }, 'Forgot password'),
+        h('div', { class: 'spacer' }),
+        h('button', { class: 'btn sm ghost danger', onclick: async () => {
+          if (!await confirmDlg('Remove login?', `${member.full_name} will no longer be able to sign in. Their records stay.`, 'Remove login')) return;
+          await api.deleteLogin(prof.user_id); m.close(); toast('Login removed'); await reload();
+        } }, 'Remove login')))
+    : h('div', { class: 'stack' },
+      h('div', { class: 'row' },
+        h('button', { class: 'btn sm primary', onclick: async () => { const r = await api.giveLogin(id); m.close(); await reload(); loginMessageDlg(member, r.username, r.password); } }, 'Give login'),
+        inv ? h('button', { class: 'btn sm ghost', onclick: () => { m.close(); inviteDlg(member, inv); } }, 'Show invite link')
+          : h('button', { class: 'btn sm ghost', onclick: async () => { const r = await api.createInvite(id); m.close(); await reload(); inviteDlg(member, r); } }, 'Send invite link instead')),
+      h('p', { class: 'hint', style: { margin: 0 } }, `Give login uses your next ready login (${readyFree().length} left) and gives you a message to send.`));
 
   m = modal({
     title: member.full_name, wide: true,
@@ -607,25 +642,63 @@ function inviteDlg(member, inv) {
   });
 }
 
-function credentialsDlg(member, prof) {
-  const suggested = member.full_name.toLowerCase().normalize('NFD').replace(/[^a-z\s]/g, '').trim().split(/\s+/);
-  const u = input({ value: prof?.username || (suggested[0] + (suggested.length > 1 ? '.' + suggested[suggested.length - 1][0] : '')), disabled: !!prof, autocapitalize: 'none' });
-  const p = input({ value: genPassword() });
-  const done = (user, pass) => modal({
-    title: 'Login details',
-    body: h('div', { class: 'stack' }, h('p', { style: { margin: 0 } }, `Give these to ${member.full_name}. The password is shown only now.`),
-      h('div', { class: 'preview serif', style: { fontSize: '20px' } }, h('div', {}, 'Username: ', h('b', {}, user)), h('div', {}, 'Password: ', h('b', {}, pass))),
-      h('p', { class: 'hint' }, `They sign in at ${location.origin}${location.pathname} and can change the password afterwards.`)),
-    actions: [{ label: 'Copy', onClick: async () => { await navigator.clipboard.writeText(`Sinking Fund login\nUsername: ${user}\nPassword: ${pass}\n${location.origin}${location.pathname}`); toast('Copied'); } }, { label: 'Done', primary: true }],
-  });
+const appLink = () => `${location.origin}${location.pathname}`;
+const readyFree = () => S.data.profiles.filter((p) => p.role === 'member' && !p.member_id);
+
+function loginMessageDlg(member, username, password) {
+  const first = member.full_name.split(/\s+/)[0];
+  const msg = `Hi ${first}! Here is your login for our 2027 Sinking Fund:\n\n`
+    + `Open: ${appLink()}\nUsername: ${username}\nPassword: ${password}\n\n`
+    + `After you sign in, you will be asked to choose your own password.\n`
+    + `Tip: add the page to your Home Screen so it opens like an app.`;
+  const actions = [{ label: 'Copy message', onClick: async () => { await navigator.clipboard.writeText(msg); toast('Copied — paste it in Messenger or SMS'); } }];
+  if (navigator.share) actions.push({ label: 'Share…', onClick: async () => { try { await navigator.share({ text: msg }); } catch { /* cancelled */ } } });
+  actions.push({ label: 'Done', primary: true });
   modal({
-    title: prof ? `Reset password · ${member.full_name}` : `Create login · ${member.full_name}`,
-    body: h('div', { class: 'stack' }, field('Username', u, 'Lowercase letters, numbers, dot, dash or underscore.'), field('Password', p, 'At least 8 characters. A strong one is suggested.')),
-    actions: [{ label: 'Cancel' }, { label: prof ? 'Reset password' : 'Create login', primary: true, onClick: async (close) => {
-      const user = u.value.trim().toLowerCase();
-      if (!prof) await api.createLogin(member.id, user, p.value); else await api.resetPassword(prof.user_id, p.value);
-      close(); await reload(); done(user, p.value);
+    title: `Login for ${member.full_name}`,
+    body: h('div', { class: 'stack' },
+      h('p', { style: { margin: 0 } }, `Send this to ${first}. The temporary password stops working once they choose their own.`),
+      h('div', { class: 'preview', style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '14px' } }, msg)),
+    actions,
+  });
+}
+
+function readyLoginsCard() {
+  const free = readyFree().length;
+  return h('div', { class: 'card flat' }, h('div', { class: 'row' },
+    h('div', {}, h('b', {}, 'Ready logins'), h('div', { class: 'muted small' },
+      free ? `${free} ready to give. Open a member and tap “Give login”.` : 'Create logins in advance, then give one to each member when they confirm.')),
+    h('div', { class: 'spacer' }),
+    h('button', { class: 'btn sm', onclick: readyListDlg }, 'See list'),
+    h('button', { class: 'btn sm primary', onclick: createReadyDlg }, 'Create ready logins')));
+}
+
+function createReadyDlg() {
+  const n = input({ type: 'number', min: 1, max: 50, value: 20 });
+  modal({
+    title: 'Create ready logins',
+    body: h('div', { class: 'stack' }, field('How many?', n, 'Usernames are member01, member02, … each with an easy temporary password.')),
+    actions: [{ label: 'Cancel' }, { label: 'Create', primary: true, onClick: async (close) => {
+      const count = Math.min(50, Math.max(1, Number(n.value) || 0));
+      await api.createReady(count); close(); toast(`${count} logins ready`); await reload(); readyListDlg();
     } }],
+  });
+}
+
+function readyListDlg() {
+  const temp = Object.fromEntries((S.data.tempPasswords || []).map((x) => [x.user_id, x.password]));
+  const list = S.data.profiles.filter((p) => p.role === 'member').sort((a, b) => a.username.localeCompare(b.username))
+    .map((p) => ({ username: p.username, password: temp[p.user_id] || '(changed by member)', member: p.member_id ? memberById(p.member_id)?.full_name || '' : '' }));
+  modal({
+    title: 'Logins', wide: true,
+    body: list.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Username'), h('th', {}, 'Temporary password'), h('th', {}, 'Given to'))),
+      h('tbody', {}, list.map((r) => h('tr', {}, h('td', {}, r.username), h('td', { style: { fontFamily: 'ui-monospace, monospace' } }, r.password),
+        h('td', {}, r.member || h('span', { class: 'muted' }, 'Not given yet')))))))
+      : h('p', { class: 'muted' }, 'No logins yet. Tap “Create ready logins”.'),
+    actions: [
+      { label: 'Download list', onClick: () => downloadFile('sinking-fund-logins.csv', toCSV(list.map((r) => ({ Username: r.username, 'Temporary password': r.password, 'Given to': r.member || 'Not given yet' }))), 'text/csv') },
+      { label: 'Close', primary: true }],
   });
 }
 
