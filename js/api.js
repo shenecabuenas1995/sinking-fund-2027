@@ -48,7 +48,7 @@ function supabaseApi() {
     bootstrapAdmin: (username, password) => fn('bootstrap_admin', { username, password }),
 
     async loadAdmin() {
-      const [settings, members, contributions, loans, loanPayments, entries, profiles] = await Promise.all([
+      const [settings, members, contributions, loans, loanPayments, entries, profiles, invites] = await Promise.all([
         all(sb.from('settings').select('*').single()),
         all(sb.from('members').select('*').order('full_name')),
         all(sb.from('contribution_payments').select('*').order('paid_on')),
@@ -56,8 +56,9 @@ function supabaseApi() {
         all(sb.from('loan_payments').select('*').order('paid_on')),
         all(sb.from('fund_entries').select('*').order('entry_date')),
         all(sb.from('profiles').select('*')),
+        all(sb.from('invites').select('*')),
       ]);
-      return { settings, members, contributions, loans, loanPayments, entries, profiles };
+      return { settings, members, contributions, loans, loanPayments, entries, profiles, invites };
     },
     async loadMember() {
       const [settings, members, contributions, loans, loanPayments, comaker, entries] = await Promise.all([
@@ -81,6 +82,14 @@ function supabaseApi() {
     createLogin: (member_id, username, password) => fn('create', { member_id, username, password }),
     resetPassword: (user_id, password) => fn('reset_password', { user_id, password }),
     deleteLogin: (user_id) => fn('delete', { user_id }),
+    createInvite: (member_id) => fn('invite', { member_id }),
+    cancelInvite: async (member_id) => must(await sb.from('invites').delete().eq('member_id', member_id)),
+    inviteInfo: (code) => fn('invite_info', { code }),
+    async claimInvite(code, username, password) {
+      await sb.auth.signOut();
+      const r = await fn('claim_invite', { code, username, password });
+      return this.signIn(r.username, password);
+    },
   };
 }
 
@@ -94,6 +103,7 @@ function demoApi() {
   const load = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } };
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { /* ignore */ } };
   let db = load() || seed();
+  db.invites ||= [];
   let current = null;
   try { current = JSON.parse(sessionStorage.getItem(KEY + '-who')); } catch { /* none */ }
 
@@ -133,7 +143,7 @@ function demoApi() {
     const entries = [{ id: uid(), entry_date: '2026-12-05', kind: 'expense', amount: 150, description: 'Bank transfer fees', member_id: null }];
     const profiles = [{ user_id: 'demo-admin', username: 'admin', role: 'admin', member_id: null },
       { user_id: 'demo-carla', username: 'carla', role: 'member', member_id: members[2].id }];
-    return { settings, members, contributions, loans, loanPayments, entries, profiles, audit: [] };
+    return { settings, members, contributions, loans, loanPayments, entries, profiles, invites: [], audit: [] };
   }
 
   const tableKey = { members: 'members', contribution_payments: 'contributions', loans: 'loans', loan_payments: 'loanPayments', fund_entries: 'entries' };
@@ -162,7 +172,7 @@ function demoApi() {
     },
     async signIn(username, password) {
       const p = db.profiles.find((x) => x.username === String(username).toLowerCase().trim());
-      if (!p || password !== 'demo1234') throw new Error('Incorrect username or password. (Demo: admin or carla / demo1234)');
+      if (!p || password !== (p.password || 'demo1234')) throw new Error('Incorrect username or password. (Demo: admin or carla / demo1234)');
       current = { user_id: p.user_id };
       try { sessionStorage.setItem(KEY + '-who', JSON.stringify(current)); } catch { /* ignore */ }
       return this.session();
@@ -219,6 +229,36 @@ function demoApi() {
     },
     async resetPassword() { /* demo */ },
     async deleteLogin(user_id) { db.profiles = db.profiles.filter((p) => p.user_id !== user_id); save(); },
+    async createInvite(member_id) {
+      if (db.profiles.some((p) => p.member_id === member_id)) throw new Error('This member already has a login.');
+      const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      const code = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => A[b % A.length]).join('');
+      const expires_at = new Date(Date.now() + 14 * 864e5).toISOString();
+      db.invites = db.invites.filter((i) => i.member_id !== member_id).concat({ code, member_id, expires_at });
+      save(); return { code, expires_at };
+    },
+    async cancelInvite(member_id) { db.invites = db.invites.filter((i) => i.member_id !== member_id); save(); },
+    async inviteInfo(code) {
+      const inv = db.invites.find((i) => i.code === String(code).toUpperCase());
+      if (!inv || new Date(inv.expires_at) < new Date()) throw new Error('This invite link is no longer valid. Please ask the administrator for a new one.');
+      const full = db.members.find((m) => m.id === inv.member_id)?.full_name || '';
+      const parts = full.toLowerCase().split(/\s+/);
+      return { first_name: full.split(/\s+/)[0], suggested: parts[0] + (parts.length > 1 ? '.' + parts[parts.length - 1][0] : '') };
+    },
+    async claimInvite(code, username, password) {
+      await this.inviteInfo(code);
+      const inv = db.invites.find((i) => i.code === String(code).toUpperCase());
+      const u = String(username).toLowerCase().trim();
+      if (!/^[a-z0-9._-]{3,32}$/.test(u)) throw new Error('Username: 3–32 letters or numbers (dot, dash and underscore allowed, no spaces).');
+      if (password.length < 8) throw new Error('Password must be at least 8 characters.');
+      if (db.profiles.some((p) => p.username === u)) throw new Error('That username is taken. Please choose another.');
+      const user_id = uid();
+      db.profiles.push({ user_id, username: u, role: 'member', member_id: inv.member_id, password });
+      db.invites = db.invites.filter((i) => i !== inv); save();
+      current = { user_id };
+      try { sessionStorage.setItem(KEY + '-who', JSON.stringify(current)); } catch { /* ignore */ }
+      return this.session();
+    },
     resetDemo() { db = seed(); save(); },
   };
 }

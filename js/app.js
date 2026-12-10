@@ -16,6 +16,8 @@ const S = { session: null, data: null, sum: null, today: todayISO(), view: {} };
 // ---------------------------------------------------------------------
 async function boot() {
   applyTheme();
+  const join = location.hash.match(/^#\/join\/([A-Za-z0-9-]+)/);
+  if (join) return renderJoin(join[1]);
   try {
     S.session = await api.session();
     if (!S.session) return (await api.needsAdmin().catch(() => false)) ? renderSetup() : renderLogin();
@@ -80,6 +82,37 @@ function renderSetup() {
     try { await api.bootstrapAdmin(u.value.toLowerCase().trim(), p.value); await api.signIn(u.value, p.value); await boot(); }
     catch (x) { err.textContent = x.message; } finally { btn.disabled = false; }
   });
+}
+
+async function renderJoin(code) {
+  const leave = () => { history.replaceState(null, '', location.pathname); boot(); };
+  let info;
+  try { info = await api.inviteInfo(code); }
+  catch (x) {
+    const btn = h('button', { class: 'btn primary', type: 'button', style: { width: '100%' }, onclick: leave }, 'Go to sign in');
+    loginShell('Link not valid', x.message, [btn]);
+    return;
+  }
+  const u = input({ value: info.suggested || '', autocomplete: 'username', autocapitalize: 'none', spellcheck: false, required: true });
+  const p = input({ type: 'password', autocomplete: 'new-password', required: true, minLength: 8 });
+  const p2 = input({ type: 'password', autocomplete: 'new-password', required: true });
+  const btn = h('button', { class: 'btn primary', type: 'submit', style: { width: '100%' } }, 'Create my login');
+  const { form, err } = loginShell(`Hi ${info.first_name || 'there'}!`,
+    'Choose your own username and password. You will use them every time you open the Sinking Fund.',
+    [field('Username', u, 'Letters or numbers, no spaces. Example: juan.d'), field('Password', p, 'At least 8 characters.'), field('Type the password again', p2), btn]);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault(); err.textContent = '';
+    if (!/^[a-z0-9._-]{3,32}$/.test(u.value.trim().toLowerCase())) { err.textContent = 'Username: 3–32 letters or numbers (dot, dash and underscore allowed, no spaces).'; return; }
+    if (p.value !== p2.value) { err.textContent = 'The two passwords do not match.'; return; }
+    btn.disabled = true;
+    try {
+      S.session = await api.claimInvite(code, u.value, p.value);
+      history.replaceState(null, '', location.pathname);
+      toast(`Welcome! Your username is ${u.value.trim().toLowerCase()}`);
+      await boot();
+    } catch (x) { err.textContent = x.message; } finally { btn.disabled = false; }
+  });
+  u.focus();
 }
 
 // ---------------------------------------------------------------------
@@ -511,6 +544,7 @@ function memberDetail(id) {
   const co = S.sum.loanRows.filter((r) => r.loan.comaker_member_id === id);
   const pays = S.data.contributions.filter((c) => c.member_id === id).sort((a, b) => a.payday.localeCompare(b.payday) || a.paid_on.localeCompare(b.paid_on));
   const adv = S.data.entries.filter((e) => e.kind === 'advance' && e.member_id === id);
+  const inv = (S.data.invites || []).find((i) => i.member_id === id && new Date(i.expires_at) > new Date());
   let m;
   const loginBox = prof
     ? h('div', { class: 'row' }, badge('@' + prof.username, 'accent plain'), h('div', { class: 'spacer' }),
@@ -519,7 +553,13 @@ function memberDetail(id) {
         if (!await confirmDlg('Remove login?', `${member.full_name} will no longer be able to sign in. Their records stay.`, 'Remove login')) return;
         await api.deleteLogin(prof.user_id); m.close(); toast('Login removed'); await reload();
       } }, 'Remove login'))
-    : h('div', { class: 'row' }, h('span', { class: 'muted small' }, 'No login yet.'), h('div', { class: 'spacer' }), h('button', { class: 'btn sm primary', onclick: () => { m.close(); credentialsDlg(member, null); } }, 'Create login'));
+    : inv
+      ? h('div', { class: 'row' }, h('span', { class: 'muted small' }, `Invite link sent · works until ${fdate(inv.expires_at.slice(0, 10))}`), h('div', { class: 'spacer' }),
+        h('button', { class: 'btn sm primary', onclick: () => { m.close(); inviteDlg(member, inv); } }, 'Show link'),
+        h('button', { class: 'btn sm ghost danger', onclick: async () => { await api.cancelInvite(id); m.close(); toast('Invite cancelled'); await reload(); } }, 'Cancel invite'))
+      : h('div', { class: 'row' }, h('span', { class: 'muted small' }, 'No login yet.'), h('div', { class: 'spacer' }),
+        h('button', { class: 'btn sm primary', onclick: async () => { const r = await api.createInvite(id); m.close(); await reload(); inviteDlg(member, r); } }, 'Invite link'),
+        h('button', { class: 'btn sm ghost', onclick: () => { m.close(); credentialsDlg(member, null); } }, 'Set login myself'));
 
   m = modal({
     title: member.full_name, wide: true,
@@ -544,6 +584,26 @@ function memberDetail(id) {
             h('td', {}, loan.borrower_name), h('td', { class: 'num' }, money(ls.balance)), h('td', { class: 'num' }, ls.comakerShareProjected ? `+${money(ls.comakerShare)}` : '—'))))) : h('p', { class: 'muted' }, 'None.'),
           adv.length ? [h('h3', { style: { marginTop: '20px' } }, 'Advances (deducted at payout)'), h('p', {}, adv.map((a) => `${fdate(a.entry_date)} · ${money(a.amount)}`).join(' · '))] : null))),
     actions: [{ label: 'Edit member', onClick: (close) => { close(); memberForm(member); } }, { label: 'Close', primary: true }],
+  });
+}
+
+function inviteDlg(member, inv) {
+  const link = `${location.origin}${location.pathname}#/join/${inv.code}`;
+  const first = member.full_name.split(/\s+/)[0];
+  const msg = `Hi ${first}! Here is your personal link for our 2027 Sinking Fund:\n${link}\n\n`
+    + `1. Tap the link.\n2. Choose your own username and password, then tap "Create my login".\n`
+    + `3. Next time, open ${location.origin}${location.pathname} and sign in with that username and password.\n\n`
+    + `This link is only for you, works once, and expires on ${fdate(inv.expires_at.slice(0, 10))}.`;
+  const actions = [{ label: 'Copy message', onClick: async () => { await navigator.clipboard.writeText(msg); toast('Message copied — paste it in Messenger or SMS'); } }];
+  if (navigator.share) actions.push({ label: 'Share…', onClick: async () => { try { await navigator.share({ text: msg }); } catch { /* cancelled */ } } });
+  actions.push({ label: 'Done', primary: true });
+  modal({
+    title: `Invite link · ${member.full_name}`,
+    body: h('div', { class: 'stack' },
+      h('p', { style: { margin: 0 } }, `Send this to ${first} only. They will choose their own username and password — you don't need to give them one.`),
+      h('div', { class: 'preview', style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '14px' } }, msg),
+      h('p', { class: 'hint' }, 'The link works once. If it expires or gets lost, open the member and make a new one.')),
+    actions,
   });
 }
 
