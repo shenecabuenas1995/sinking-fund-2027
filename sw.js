@@ -1,5 +1,5 @@
 // App-shell cache. Financial data is NEVER cached: API calls always go to the network.
-const VERSION = 'sf2027-v3';
+const VERSION = 'sf2027-v4';
 const SHELL = ['./', 'index.html', 'styles.css', 'manifest.webmanifest', 'vendor/supabase.js',
   'js/app.js', 'js/api.js', 'js/engine.js', 'js/ui.js', 'js/config.js', 'icons/icon.svg', 'icons/icon-192.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL))); self.skipWaiting(); });

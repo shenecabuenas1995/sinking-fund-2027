@@ -44,7 +44,7 @@ function loginShell(title, sub, formKids) {
   const err = h('div', { class: 'err-text' });
   const form = h('form', { class: 'stack' }, h('div', {}, h('div', { class: 'eyebrow' }, 'Members area'), h('h2', { class: 'serif' }, title), h('p', { class: 'muted', style: { margin: '6px 0 0' } }, sub)), ...formKids, err);
   app.replaceChildren(
-    DEMO ? h('div', { class: 'demo-banner' }, 'Design preview — sample data only. Sign in with admin / demo1234 or carla / demo1234.') : null,
+    ...(DEMO ? [h('div', { class: 'demo-banner' }, 'Design preview — sample data only. Sign in with admin / demo1234 or carla / demo1234.')] : []),
     h('div', { class: 'login' },
       h('div', { class: 'login-art' },
         h('div', { class: 'brand', style: { padding: 0 } }, h('div', { class: 'brand-mark', style: { background: 'rgba(255,255,255,.14)' } }, 'S'),
@@ -99,7 +99,7 @@ function render() {
   const name = isAdmin() ? S.session.profile.username : S.data.member?.full_name;
   const main = h('main', { class: 'main' });
   app.replaceChildren(
-    DEMO ? h('div', { class: 'demo-banner' }, 'Design preview — sample data stored only in this browser. ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); api.resetDemo(); reload(); } }, 'Reset sample data')) : null,
+    ...(DEMO ? [h('div', { class: 'demo-banner' }, 'Design preview — sample data stored only in this browser. ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); api.resetDemo(); reload(); } }, 'Reset sample data'))] : []),
     h('div', { class: 'shell' },
       h('aside', { class: 'sidebar' },
         brand(), h('nav', { class: 'nav' }, nav.map(link)),
